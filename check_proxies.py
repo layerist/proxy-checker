@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Proxy Validator v13.1
+Proxy Validator v13.2
 
 Robust, bounded-concurrency validator for large HTTP, HTTPS-to-proxy,
 SOCKS4, SOCKS5 and SOCKS5h proxy lists.
 
 Highlights:
-- Correct URL defaults and strict endpoint validation.
+- Strict proxy and test endpoint validation.
 - Explicit-scheme proxies are tested only with that scheme.
 - Bounded in-flight futures and graceful interruption.
 - Per-candidate requests.Session prevents unbounded ProxyManager growth.
@@ -15,7 +15,8 @@ Highlights:
 - User-specified in-flight limits are honored exactly.
 - Non-finite timeout values are rejected.
 - Credential redaction also covers exception text.
-- Optional hard cap on HTTP attempts per proxy.
+- Fair protocol scheduling under a shared HTTP attempt cap.
+- Streamed, explicitly budgeted redirects and bounded retry delays.
 - Memory or SQLite-backed input deduplication.
 - Atomic, optionally durable output replacement.
 - Optional TSV diagnostics with credential redaction.
@@ -64,14 +65,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 from typing import Iterable, Iterator, Sequence, TextIO
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import requests
 import urllib3
 from requests.adapters import HTTPAdapter
 
 
-VERSION = "13.1"
+VERSION = "13.2"
 
 DEFAULT_TEST_URLS = (
     "https://api.ipify.org?format=json",
@@ -83,6 +84,8 @@ SUPPORTED_PROTOCOLS = ("http", "https", "socks5", "socks5h", "socks4")
 SOCKS_PROTOCOLS = frozenset({"socks4", "socks5", "socks5h"})
 
 MAX_RESPONSE_BYTES = 64 * 1024
+MAX_REDIRECTS = 30
+MAX_RETRY_BACKOFF = 60.0
 DEFAULT_DEDUP_MEMORY_THRESHOLD_MB = 128
 DETAILS_HEADER = (
     "proxy\tstatus\tprotocol\tlatency_ms\tttfb_ms\t"
@@ -94,10 +97,6 @@ STOP_EVENT = Event()
 SCHEME_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 BRACKETED_AUTH_RE = re.compile(
     r"^\[(?P<host>[^\]]+)\]:(?P<port>\d+):(?P<user>[^:]*):(?P<password>.*)$"
-)
-URL_AUTH_RE = re.compile(
-    r"\b(?P<scheme>https?|socks4|socks5h?)://[^@\s]+@",
-    re.IGNORECASE,
 )
 
 
@@ -180,7 +179,9 @@ def validate_host(host: str) -> str:
         raise ValueError("host contains whitespace")
     if any(ord(char) < 32 or ord(char) == 127 for char in host):
         raise ValueError("host contains control characters")
-    if any(char in host for char in "/?#@\\"):
+    if any(char in host for char in "/?#@\\[]"):
+        raise ValueError("host contains invalid URL characters")
+    if "%" in host and ":" not in host:
         raise ValueError("host contains invalid URL characters")
 
     # Colons are only valid in IPv6 literals, never ordinary DNS hostnames.
@@ -200,6 +201,8 @@ def validate_host(host: str) -> str:
 
 def validate_port(port_text: str | int) -> int:
     try:
+        if isinstance(port_text, str) and not re.fullmatch(r"[0-9]+", port_text.strip()):
+            raise ValueError("port is not decimal")
         port = int(port_text)
     except (TypeError, ValueError) as exc:
         raise ValueError("port is not an integer") from exc
@@ -249,6 +252,8 @@ def parse_proxy_line(line: str, default_protocols: Sequence[str]) -> ProxyCandid
     raw = line.strip()
     if not raw:
         raise ValueError("empty line")
+    if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        raise ValueError("proxy contains control characters")
 
     if SCHEME_PREFIX_RE.match(raw):
         try:
@@ -268,6 +273,13 @@ def parse_proxy_line(line: str, default_protocols: Sequence[str]) -> ProxyCandid
 
         if hostname is None or port is None:
             raise ValueError("missing host or port")
+        authority = parsed.netloc.rsplit("@", 1)[-1]
+        if authority.startswith("[") and (
+            ":" not in hostname or not re.fullmatch(r"\[[^\]]+\]:[0-9]+", authority)
+        ):
+            raise ValueError("invalid bracketed proxy authority")
+        if any(char.isspace() for char in hostname):
+            raise ValueError("host contains whitespace")
         if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
             raise ValueError("proxy URL must not contain path, query or fragment")
 
@@ -281,20 +293,19 @@ def parse_proxy_line(line: str, default_protocols: Sequence[str]) -> ProxyCandid
 
         return ProxyCandidate(raw, host, port, username, password, (scheme,))
 
+    auth_error: ValueError | None = None
     if "@" in raw:
         auth, address = raw.rsplit("@", 1)
-        if ":" not in auth:
-            raise ValueError("authentication must be user:password")
-        username, password = auth.split(":", 1)
-        host, port = parse_host_port(address)
-        return ProxyCandidate(
-            raw,
-            host,
-            port,
-            username,
-            password,
-            tuple(default_protocols),
-        )
+        try:
+            if ":" not in auth:
+                raise ValueError("authentication must be user:password")
+            username, password = auth.split(":", 1)
+            host, port = parse_host_port(address)
+        except ValueError as exc:
+            # An @ can also be part of a password in host:port:user:password.
+            auth_error = exc
+        else:
+            return ProxyCandidate(raw, host, port, username, password, tuple(default_protocols))
 
     bracketed = BRACKETED_AUTH_RE.match(raw)
     if bracketed:
@@ -334,6 +345,8 @@ def parse_proxy_line(line: str, default_protocols: Sequence[str]) -> ProxyCandid
                 tuple(default_protocols),
             )
 
+    if auth_error is not None:
+        raise auth_error
     host, port = parse_host_port(raw)
     return ProxyCandidate(raw, host, port, None, None, tuple(default_protocols))
 
@@ -358,60 +371,44 @@ def output_proxy_value(result: CheckResult, mode: str) -> str:
 
 
 def redact_proxy_value(value: str) -> str:
-    """Best-effort credential masking for logs/reports."""
+    """Mask userinfo, including ambiguous or malformed authenticated entries."""
     try:
-        if SCHEME_PREFIX_RE.match(value):
-            parsed = urlsplit(value)
-            if parsed.username is None:
-                return URL_AUTH_RE.sub(
-                    lambda match: f"{match.group('scheme')}://***:***@",
-                    value,
-                )
-
-            host = parsed.hostname or ""
-            host = format_host_for_url(host)
-            port = f":{parsed.port}" if parsed.port is not None else ""
-            return f"{parsed.scheme}://***:***@{host}{port}"
-
-        if "@" in value:
-            _auth, address = value.rsplit("@", 1)
-            return f"***:***@{address}"
-
-        bracketed = BRACKETED_AUTH_RE.match(value)
-        if bracketed:
-            return (
-                f"[{bracketed.group('host')}]:{bracketed.group('port')}:***:***"
-            )
-
-        parts = value.split(":")
-        if len(parts) >= 4 and parts[1].isdigit():
-            return f"{parts[0]}:{parts[1]}:***:***"
+        candidate = parse_proxy_line(value, ("http",))
     except (ValueError, TypeError):
-        # A malformed URL (for example, a nonnumeric port) may be the very
-        # reason the proxy failed. Still mask its userinfo in diagnostics.
-        return URL_AUTH_RE.sub(
-            lambda match: f"{match.group('scheme')}://***:***@",
-            value,
-        )
-
-    return value
+        # Invalid input may contain credentials we cannot safely distinguish.
+        return "[invalid proxy redacted]"
+    if candidate.username is None:
+        return value
+    host = format_host_for_url(candidate.host)
+    if SCHEME_PREFIX_RE.match(value):
+        return f"{candidate.protocols[0]}://***:***@{host}:{candidate.port}"
+    return f"***:***@{host}:{candidate.port}"
 
 
 def redact_error_text(result: CheckResult) -> str | None:
     if result.error is None:
         return None
+    # An exception can contain decoded, encoded, truncated or standalone
+    # credentials (including those in an invalid input). In redacted reports,
+    # do not retain arbitrary exception text. The status and attempt metadata
+    # still identify the failure without leaking secrets.
+    if result.status in {"tcp_fail", "cancelled"}:
+        if result.error in {"tcp_timeout", "dns:gaierror", "tcp:ConnectionRefusedError",
+                            "tcp:OSError", "tcp:TimeoutError"}:
+            return result.error
+    if result.status == "proxy_auth_required":
+        return "proxy authentication required"
+    if result.status == "unsupported_proxy_scheme":
+        return "proxy protocol unavailable or unsupported"
+    return f"{result.status}; diagnostic text withheld in redacted report"
 
-    text = result.error
-    for value in (result.proxy, result.canonical_url):
-        if value:
-            text = text.replace(value, redact_proxy_value(value))
 
-    # requests/urllib3 may normalize or re-render a proxy URL inside a nested
-    # exception, so exact replacement alone is not sufficient.
-    return URL_AUTH_RE.sub(
-        lambda match: f"{match.group('scheme')}://***:***@",
-        text,
-    )
+class StreamingSession(requests.Session):
+    def resolve_redirects(self, *args: object, **kwargs: object) -> Iterator:
+        # Even allow_redirects=False normally makes requests consume the body
+        # of a redirect to prepare Response.next. Follow redirects explicitly
+        # instead, without downloading arbitrary intermediate response bodies.
+        return iter(())
 
 
 def create_session(user_agent: str) -> requests.Session:
@@ -423,13 +420,14 @@ def create_session(user_agent: str) -> requests.Session:
     of proxies seen. Per-candidate sessions bound that cache while preserving
     connection reuse across retries/endpoints for the same candidate.
     """
-    session = requests.Session()
+    session = StreamingSession()
     session.trust_env = False
     session.headers.update(
         {
             "User-Agent": user_agent,
             "Accept": "application/json,text/plain;q=0.9,*/*;q=0.8",
             "Connection": "keep-alive",
+            "Accept-Encoding": "identity",
         }
     )
 
@@ -466,7 +464,7 @@ def read_limited_response(
     size = 0
 
     for chunk in response.iter_content(chunk_size=4096):
-        if deadline is not None and time.perf_counter() > deadline:
+        if STOP_EVENT.is_set() or (deadline is not None and time.perf_counter() > deadline):
             return b"".join(chunks), True
 
         if not chunk:
@@ -492,7 +490,7 @@ def extract_ip(payload_bytes: bytes) -> str | None:
 
     try:
         payload = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
+    except (ValueError, RecursionError):
         pass
 
     candidates: list[str] = []
@@ -539,10 +537,10 @@ def classify_request_error(
 
     # CONNECT authentication failures are commonly raised as ProxyError rather
     # than returned as a Response with status_code == 407.
-    if "407" in message and (
-        "proxy" in message
-        or "tunnel connection failed" in message
-        or "authentication required" in message
+    if re.search(r"\b407\b", message) and (
+        "tunnel connection failed: 407" in message
+        or "407 proxy authentication" in message
+        or "407 authentication required" in message
     ):
         return "proxy_auth_required", True
 
@@ -559,6 +557,9 @@ def classify_request_error(
     if isinstance(exc, requests.exceptions.SSLError):
         return "ssl_error", False
     if isinstance(exc, requests.exceptions.ConnectionError):
+        # requests wraps urllib3's streaming-body read timeouts as ConnectionError.
+        if any(isinstance(arg, urllib3.exceptions.ReadTimeoutError) for arg in exc.args):
+            return "read_timeout", False
         return "connection_error", False
     if isinstance(exc, requests.exceptions.TooManyRedirects):
         return "too_many_redirects", False
@@ -617,13 +618,20 @@ def check_proxy(
 
     # A list may contain explicit SOCKS URLs even when --protocols contains
     # only HTTP. Report this deterministically rather than retrying them.
-    if any(protocol in SOCKS_PROTOCOLS for protocol in candidate.protocols):
+    available_protocols = candidate.protocols
+    if any(protocol in SOCKS_PROTOCOLS for protocol in available_protocols):
         if not socks_dependency_available():
-            return CheckResult(
-                raw_proxy,
-                "unsupported_proxy_scheme",
-                error='PySocks is unavailable; install "requests[socks]"',
-            )
+            available_protocols = tuple(p for p in available_protocols if p not in SOCKS_PROTOCOLS)
+            if not available_protocols:
+                return CheckResult(
+                    raw_proxy,
+                    "unsupported_proxy_scheme",
+                    protocol=candidate.protocols[0] if len(candidate.protocols) == 1 else None,
+                    error='PySocks is unavailable; install "requests[socks]"',
+                )
+
+    if STOP_EVENT.is_set():
+        return CheckResult(raw_proxy, "cancelled")
 
     if use_tcp_check:
         tcp_ok, tcp_error = tcp_check(candidate.host, candidate.port, tcp_timeout)
@@ -648,12 +656,9 @@ def check_proxy(
     last_ttfb: float | None = None
     attempts = 0
 
-    rng = random.Random(os.urandom(16))
-    request_timeout = bounded_request_timeout(
-        connect_timeout=connect_timeout,
-        read_timeout=read_timeout,
-        max_latency=max_latency,
-    )
+    rng = random.Random()
+    skipped_protocols: set[str] = set()
+    proxy_urls = {p: canonical_proxy_url(candidate, p) for p in available_protocols}
 
     def failure_result(status: str | None = None, error: str | None = None) -> CheckResult:
         return CheckResult(
@@ -668,148 +673,160 @@ def check_proxy(
             attempts=attempts,
         )
 
+    def cap_result() -> CheckResult:
+        cap_error = "maximum attempts reached"
+        if last_error:
+            cap_error = f"{last_error}; {cap_error}"
+        return failure_result(error=cap_error)
+
     try:
-        for protocol in candidate.protocols:
-            if STOP_EVENT.is_set():
-                return failure_result("cancelled")
-
-            proxy_url = canonical_proxy_url(candidate, protocol)
-            proxy_mapping = {"http": proxy_url, "https": proxy_url}
-            last_protocol = protocol
-            last_proxy_url = proxy_url
-
-            skip_protocol = False
-
-            for retry_index in range(retries + 1):
-                endpoints = list(test_urls)
-                if len(endpoints) > 1:
-                    rng.shuffle(endpoints)
-
-                for endpoint in endpoints:
+        # Try each protocol once before consuming the budget on other endpoints
+        # or retries. Previously the default six attempts could all go to HTTP.
+        delay = min(retry_backoff, MAX_RETRY_BACKOFF)
+        for retry_index in range(retries + 1):
+            endpoints = list(test_urls)
+            if len(endpoints) > 1:
+                rng.shuffle(endpoints)
+            for endpoint in endpoints:
+                for protocol in available_protocols:
+                    if protocol in skipped_protocols:
+                        continue
                     if STOP_EVENT.is_set():
                         return failure_result("cancelled")
-
                     if max_attempts and attempts >= max_attempts:
-                        cap_error = "maximum attempts reached"
-                        if last_error:
-                            cap_error = f"{last_error}; {cap_error}"
-                        return failure_result(error=cap_error)
+                        return cap_result()
 
-                    attempts += 1
+                    proxy_url = proxy_urls[protocol]
+                    proxy_mapping = {"http": proxy_url, "https": proxy_url}
+                    last_protocol = protocol
+                    last_proxy_url = proxy_url
                     last_endpoint = endpoint
                     last_latency = None
                     last_ttfb = None
+                    last_error = None
                     started = time.perf_counter()
+                    deadline = started + max_latency
+                    current_url = endpoint
+                    redirects = 0
+                    # Test attempts must be independent, including cookies.
+                    session.cookies.clear()
 
                     try:
-                        with session.get(
-                            endpoint,
-                            proxies=proxy_mapping,
-                            timeout=request_timeout,
-                            verify=verify_tls,
-                            allow_redirects=True,
-                            stream=True,
-                        ) as response:
-                            headers_received = time.perf_counter()
-                            last_ttfb = headers_received - started
-                            last_latency = last_ttfb
+                        while True:
+                            if STOP_EVENT.is_set():
+                                return failure_result("cancelled")
+                            remaining = deadline - time.perf_counter()
+                            if remaining <= 0:
+                                last_latency = time.perf_counter() - started
+                                last_status = "too_slow"
+                                last_error = "attempt latency budget exceeded"
+                                break
+                            if max_attempts and attempts >= max_attempts:
+                                return cap_result()
+                            attempts += 1
+                            timeout = bounded_request_timeout(
+                                connect_timeout=connect_timeout,
+                                read_timeout=read_timeout,
+                                max_latency=remaining,
+                            )
+                            with session.get(
+                                current_url,
+                                proxies=proxy_mapping,
+                                timeout=timeout,
+                                verify=verify_tls,
+                                allow_redirects=False,
+                                stream=True,
+                            ) as response:
+                                last_ttfb = time.perf_counter() - started
+                                last_latency = last_ttfb
 
-                            if response.status_code != 200:
                                 if response.status_code == 407:
                                     last_status = "proxy_auth_required"
                                     last_error = "proxy returned HTTP 407"
-                                    skip_protocol = True
+                                    skipped_protocols.add(protocol)
                                     break
 
-                                last_status = f"http_{response.status_code}"
-                                last_error = (
-                                    f"endpoint returned HTTP {response.status_code}"
-                                )
-                                continue
+                                if last_ttfb > max_latency:
+                                    last_status = "too_slow"
+                                    last_error = f"TTFB {last_ttfb:.3f}s > {max_latency:.3f}s"
+                                    break
 
-                            if last_ttfb > max_latency:
-                                last_status = "too_slow"
-                                last_error = (
-                                    f"TTFB {last_ttfb:.3f}s > {max_latency:.3f}s"
-                                )
-                                continue
+                                if response.is_redirect:
+                                    last_status = f"http_{response.status_code}"
+                                    last_error = "redirect not completed"
+                                    if redirects >= MAX_REDIRECTS:
+                                        last_status = "too_many_redirects"
+                                        last_error = "redirect limit reached"
+                                        break
+                                    target = urljoin(current_url, response.headers["Location"])
+                                    try:
+                                        validate_http_url(target, allow_fragment=True)
+                                    except ValueError:
+                                        last_status = "invalid_redirect"
+                                        last_error = "invalid redirect target"
+                                        break
+                                    redirects += 1
+                                    current_url = target
+                                    continue
 
-                            # If body validation is disabled, a timely HTTP 200
-                            # is enough. Avoid spending time/bandwidth reading a
-                            # response that the caller explicitly does not need.
-                            if not require_ip:
+                                if response.status_code != 200:
+                                    last_status = f"http_{response.status_code}"
+                                    last_error = f"endpoint returned HTTP {response.status_code}"
+                                    break
+
+                                exit_ip = None
+                                if require_ip:
+                                    body, deadline_exceeded = read_limited_response(
+                                        response,
+                                        MAX_RESPONSE_BYTES,
+                                        deadline=deadline,
+                                    )
+                                    last_latency = time.perf_counter() - started
+                                    if STOP_EVENT.is_set():
+                                        return failure_result("cancelled")
+                                    if deadline_exceeded or last_latency > max_latency:
+                                        last_status = "too_slow"
+                                        last_error = f"total {last_latency:.3f}s > {max_latency:.3f}s"
+                                        break
+                                    exit_ip = extract_ip(body)
+                                    if exit_ip is None:
+                                        last_status = "invalid_response"
+                                        last_error = (
+                                            "HTTP 200 received but no valid IP was found "
+                                            f"in the first {MAX_RESPONSE_BYTES} bytes"
+                                        )
+                                        break
                                 return CheckResult(
                                     proxy=raw_proxy,
                                     status="ok",
                                     protocol=protocol,
-                                    latency=last_ttfb,
+                                    latency=last_latency,
                                     ttfb=last_ttfb,
+                                    exit_ip=exit_ip,
                                     endpoint=endpoint,
                                     canonical_url=proxy_url,
                                     attempts=attempts,
                                 )
-
-                            body, deadline_exceeded = read_limited_response(
-                                response,
-                                MAX_RESPONSE_BYTES,
-                                deadline=started + max_latency,
-                            )
-                            last_latency = time.perf_counter() - started
-
-                            if deadline_exceeded or last_latency > max_latency:
-                                last_status = "too_slow"
-                                last_error = (
-                                    f"total {last_latency:.3f}s > {max_latency:.3f}s"
-                                )
-                                continue
-
-                            exit_ip = extract_ip(body)
-                            if exit_ip is None:
-                                last_status = "invalid_response"
-                                last_error = (
-                                    "HTTP 200 received but no valid IP was found "
-                                    f"in the first {MAX_RESPONSE_BYTES} bytes"
-                                )
-                                continue
-
-                            return CheckResult(
-                                proxy=raw_proxy,
-                                status="ok",
-                                protocol=protocol,
-                                latency=last_latency,
-                                ttfb=last_ttfb,
-                                exit_ip=exit_ip,
-                                endpoint=endpoint,
-                                canonical_url=proxy_url,
-                                attempts=attempts,
-                            )
-
                     except requests.RequestException as exc:
                         last_latency = time.perf_counter() - started
                         last_status, deterministic = classify_request_error(exc)
                         last_error = compact_error(exc)
                         if deterministic:
-                            skip_protocol = True
-                            break
+                            skipped_protocols.add(protocol)
                     except Exception as exc:
                         last_latency = time.perf_counter() - started
                         last_status = "unexpected_error"
-                        last_error = (
-                            f"{exc.__class__.__name__}: {compact_error(exc)}"
-                        )
+                        last_error = f"{exc.__class__.__name__}: {compact_error(exc)}"
 
-                if skip_protocol:
-                    break
-
-                if retry_index < retries:
-                    base_delay = retry_backoff * (2**retry_index)
-                    delay = (
-                        base_delay + rng.uniform(0.0, base_delay * 0.25)
-                        if base_delay > 0
-                        else 0.0
-                    )
-                    if STOP_EVENT.wait(delay):
-                        return failure_result("cancelled")
+                if len(skipped_protocols) == len(available_protocols):
+                    return failure_result()
+            if retry_index < retries:
+                if max_attempts and attempts >= max_attempts:
+                    return cap_result()
+                jittered = min(MAX_RETRY_BACKOFF, delay + rng.uniform(0.0, delay * 0.25))
+                if STOP_EVENT.wait(jittered):
+                    return failure_result("cancelled")
+                delay = min(MAX_RETRY_BACKOFF, delay * 2)
     finally:
         session.close()
 
@@ -917,17 +934,17 @@ def prepare_unique_source(
 ) -> tuple[Path, int, int, str]:
     source_path = create_temp_path(temp_dir, ".proxy-source.", ".txt")
 
-    if mode == "auto":
-        threshold_bytes = memory_threshold_mb * 1024 * 1024
-        effective_mode = (
-            "sqlite"
-            if input_path.stat().st_size >= threshold_bytes
-            else "memory"
-        )
-    else:
-        effective_mode = mode
-
     try:
+        if mode == "auto":
+            threshold_bytes = memory_threshold_mb * 1024 * 1024
+            effective_mode = (
+                "sqlite"
+                if input_path.stat().st_size >= threshold_bytes
+                else "memory"
+            )
+        else:
+            effective_mode = mode
+
         if effective_mode == "sqlite":
             total, duplicates = deduplicate_sqlite(
                 input_path,
@@ -937,6 +954,8 @@ def prepare_unique_source(
         else:
             total, duplicates = deduplicate_memory(input_path, source_path)
 
+        if STOP_EVENT.is_set():
+            raise InterruptedError("input deduplication interrupted")
         return source_path, total, duplicates, effective_mode
     except BaseException:
         source_path.unlink(missing_ok=True)
@@ -1008,45 +1027,39 @@ def non_negative_float(value: str) -> float:
     return number
 
 
+def validate_http_url(url: str, *, allow_fragment: bool = False) -> None:
+    if not url or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        raise ValueError("URL contains whitespace/control characters or is empty")
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("HTTP or HTTPS URL with a hostname required")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL must not contain credentials")
+    if parsed.port is not None:
+        validate_port(parsed.port)
+    if parsed.netloc.startswith("[") and (
+        ":" not in parsed.hostname or not re.fullmatch(r"\[[^\]]+\](?::[0-9]+)?", parsed.netloc)
+    ):
+        raise ValueError("invalid bracketed URL authority")
+    validate_host(parsed.hostname)
+    if parsed.fragment and not allow_fragment:
+        raise ValueError("URL must not contain a fragment")
+
+
 def validate_test_urls(
     parser: argparse.ArgumentParser,
     urls: Sequence[str],
 ) -> tuple[str, ...]:
     validated: list[str] = []
-
     for url in urls:
-        if (
-            not url
-            or any(char.isspace() for char in url)
-            or any(ord(char) < 32 or ord(char) == 127 for char in url)
-        ):
-            parser.error(f"invalid --test-url: {url!r}")
-
         try:
-            parsed = urlsplit(url)
-            port = parsed.port  # force validation of malformed/out-of-range ports
-            if port is not None:
-                validate_port(port)
-        except ValueError as exc:
-            parser.error(f"invalid --test-url {url!r}: {exc}")
-
-        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
-            parser.error(f"invalid --test-url: {url!r}")
-        try:
-            validate_host(parsed.hostname)
-        except ValueError as exc:
-            parser.error(f"invalid --test-url {url!r}: {exc}")
-        if parsed.username is not None or parsed.password is not None:
-            parser.error("--test-url must not contain credentials")
-        if parsed.fragment:
-            parser.error(f"--test-url must not contain a fragment: {url!r}")
-
+            validate_http_url(url)
+        except ValueError:
+            parser.error("invalid --test-url; expected HTTP(S) URL without credentials or fragment")
         if url not in validated:
             validated.append(url)
-
     if not validated:
         parser.error("at least one test URL is required")
-
     return tuple(validated)
 
 
@@ -1098,11 +1111,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=non_negative_int,
         default=6,
         help=(
-            "maximum HTTP attempts per proxy across protocols/endpoints/retries; "
+            "maximum HTTP requests per proxy across protocols/endpoints/retries/redirects; "
             "0 means unlimited"
         ),
     )
-    parser.add_argument("--retry-backoff", type=non_negative_float, default=0.15)
+    parser.add_argument("--retry-backoff", type=non_negative_float, default=0.15,
+                        help="initial retry delay in seconds; capped at 60 seconds")
     parser.add_argument("--max-latency", type=positive_float, default=8.0)
 
     parser.add_argument("--no-tcp-check", action="store_true")
@@ -1143,7 +1157,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--redact-details",
         action="store_true",
-        help="mask proxy credentials in the TSV details file",
+        help="mask proxy credentials and suppress potentially sensitive error text in TSV",
     )
 
     parser.add_argument("--progress-every", type=positive_int, default=250)
@@ -1471,9 +1485,12 @@ def run_checks(
 
             if state.interrupted and not futures:
                 break
+    except BaseException:
+        STOP_EVENT.set()
+        raise
     finally:
         # Running requests cannot be forcefully killed by ThreadPoolExecutor.
-        # Their bounded socket timeouts ensure shutdown remains finite.
+        # Socket timeouts limit inactivity, not DNS or total wall-clock time.
         executor.shutdown(wait=True, cancel_futures=True)
 
     return state, stats, valid_results
@@ -1484,17 +1501,20 @@ def paths_conflict(
     output_path: Path,
     details_path: Path | None,
 ) -> str | None:
-    input_resolved = input_path.resolve()
-    output_resolved = output_path.resolve()
+    def same_path(first: Path, second: Path) -> bool:
+        if first.resolve() == second.resolve():
+            return True
+        try:
+            return first.samefile(second)
+        except FileNotFoundError:
+            return False
 
-    if input_resolved == output_resolved:
+    if same_path(input_path, output_path):
         return "input and output paths must be different"
-
-    if details_path is not None:
-        details_resolved = details_path.resolve()
-        if details_resolved in {input_resolved, output_resolved}:
-            return "--details must differ from input and output"
-
+    if details_path is not None and (
+        same_path(details_path, input_path) or same_path(details_path, output_path)
+    ):
+        return "--details must differ from input and output"
     return None
 
 
@@ -1521,10 +1541,11 @@ def main() -> int:
 
     if any(protocol in SOCKS_PROTOCOLS for protocol in args.protocols):
         if not socks_dependency_available():
-            parser.error(
-                'SOCKS protocols requested, but PySocks is unavailable; '
-                'install with: python -m pip install "requests[socks]"'
-            )
+            message = ('SOCKS protocols requested, but PySocks is unavailable; '
+                       'install with: python -m pip install "requests[socks]"')
+            if all(protocol in SOCKS_PROTOCOLS for protocol in args.protocols):
+                parser.error(message)
+            print(f"Warning: {message}. Continuing with available protocols.", file=sys.stderr)
 
     if args.insecure:
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -1542,6 +1563,11 @@ def main() -> int:
             memory_threshold_mb=args.dedup_memory_threshold_mb,
         )
     except InterruptedError:
+        print("Input preparation interrupted; no output was replaced.", file=sys.stderr)
+        return 130
+
+    if STOP_EVENT.is_set():
+        source_path.unlink(missing_ok=True)
         print("Input preparation interrupted; no output was replaced.", file=sys.stderr)
         return 130
 
@@ -1663,6 +1689,13 @@ def main() -> int:
                 if details_handle is not None:
                     details_handle.close()
 
+        if STOP_EVENT.is_set() and state.submitted == 0:
+            temp_output.unlink(missing_ok=True)
+            if temp_details is not None:
+                temp_details.unlink(missing_ok=True)
+            print("Interrupted before validation; no output was replaced.", file=sys.stderr)
+            return 130
+
         atomic_replace(
             temp_output,
             output_path,
@@ -1722,7 +1755,7 @@ def main() -> int:
     for status, count in stats.most_common():
         print(f"  {status:<22} {count}")
 
-    return 130 if state.interrupted else 0
+    return 130 if state.interrupted or STOP_EVENT.is_set() else 0
 
 
 if __name__ == "__main__":
