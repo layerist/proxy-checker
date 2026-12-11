@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Proxy Validator v13.2
+Proxy Validator v13.3
 
 Robust, bounded-concurrency validator for large HTTP, HTTPS-to-proxy,
 SOCKS4, SOCKS5 and SOCKS5h proxy lists.
@@ -25,6 +25,9 @@ Highlights:
 - Per-attempt latency budget is also applied to connect/read timeouts.
 - Retry backoff is interruptible.
 - Useful exit codes and final status accounting.
+- Cancellation-aware source iteration and response reading.
+- Conservative redaction of ambiguous authenticated entries.
+- Shared TCP connection budget across resolved addresses.
 
 Supported input forms:
     host:port
@@ -56,10 +59,10 @@ import signal
 import socket
 import sqlite3
 import sys
-from functools import lru_cache
 import tempfile
 import time
 from collections import Counter
+from functools import lru_cache
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,7 +75,7 @@ import urllib3
 from requests.adapters import HTTPAdapter
 
 
-VERSION = "13.2"
+VERSION = "13.3"
 
 DEFAULT_TEST_URLS = (
     "https://api.ipify.org?format=json",
@@ -370,8 +373,34 @@ def output_proxy_value(result: CheckResult, mode: str) -> str:
     return result.canonical_url
 
 
+def ambiguous_auth(value: str) -> bool:
+    """Detect entries that could be interpreted using either legacy auth syntax."""
+    if "@" not in value or SCHEME_PREFIX_RE.match(value):
+        return False
+    auth, address = value.rsplit("@", 1)
+    if ":" not in auth:
+        return False
+    try:
+        parse_host_port(address)
+        bracketed = BRACKETED_AUTH_RE.fullmatch(value)
+        if bracketed:
+            validate_host(bracketed.group("host"))
+            validate_port(bracketed.group("port"))
+            return True
+        parts = value.split(":", 3)
+        if len(parts) == 4 and not value.startswith("["):
+            validate_host(parts[0])
+            validate_port(parts[1])
+            return True
+    except ValueError:
+        pass
+    return False
+
+
 def redact_proxy_value(value: str) -> str:
     """Mask userinfo, including ambiguous or malformed authenticated entries."""
+    if ambiguous_auth(value):
+        return "[ambiguous proxy redacted]"
     try:
         candidate = parse_proxy_line(value, ("http",))
     except (ValueError, TypeError):
@@ -443,15 +472,31 @@ def create_session(user_agent: str) -> requests.Session:
 
 
 def tcp_check(host: str, port: int, timeout: float) -> tuple[bool, str | None]:
+    deadline = time.monotonic() + timeout
     try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True, None
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         return False, f"dns:{exc.__class__.__name__}"
-    except (TimeoutError, socket.timeout):
-        return False, "tcp_timeout"
     except OSError as exc:
         return False, f"tcp:{exc.__class__.__name__}"
+
+    last_error = "tcp:OSError"
+    for family, socktype, proto, _, address in addresses:
+        if STOP_EVENT.is_set():
+            return False, "cancelled"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, "tcp_timeout"
+        try:
+            with socket.socket(family, socktype, proto) as sock:
+                sock.settimeout(remaining)
+                sock.connect(address)
+                return True, None
+        except TimeoutError:
+            last_error = "tcp_timeout"
+        except OSError as exc:
+            last_error = f"tcp:{exc.__class__.__name__}"
+    return False, last_error
 
 
 def read_limited_response(
@@ -460,28 +505,48 @@ def read_limited_response(
     *,
     deadline: float | None = None,
 ) -> tuple[bytes, bool]:
-    chunks: list[bytes] = []
-    size = 0
+    body = bytearray()
 
-    for chunk in response.iter_content(chunk_size=4096):
-        if STOP_EVENT.is_set() or (deadline is not None and time.perf_counter() > deadline):
-            return b"".join(chunks), True
+    def expired() -> bool:
+        return STOP_EVENT.is_set() or (
+            deadline is not None and time.perf_counter() >= deadline
+        )
 
-        if not chunk:
-            continue
+    if expired():
+        return b"", True
+    if limit <= 0:
+        return b"", False
 
-        remaining = limit - size
-        if remaining <= 0:
-            break
+    # urllib3 2.x supports short reads. Use them for identity responses so
+    # a slow trickle cannot keep a full-size read pending indefinitely.
+    # Keep requests' streaming decoder for compressed bodies and older urllib3.
+    raw = response.raw
+    encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
+    if isinstance(raw, urllib3.response.HTTPResponse) and callable(
+        getattr(raw, "read1", None)
+    ) and encoding in ("", "identity"):
+        while len(body) < limit and not expired():
+            try:
+                chunk = raw.read1(min(4096, limit - len(body)), decode_content=False)
+            except urllib3.exceptions.ReadTimeoutError as exc:
+                raise requests.exceptions.ReadTimeout(exc) from exc
+            except urllib3.exceptions.SSLError as exc:
+                raise requests.exceptions.SSLError(exc) from exc
+            except urllib3.exceptions.HTTPError as exc:
+                raise requests.exceptions.ConnectionError(exc) from exc
+            if not chunk:
+                break
+            body.extend(chunk)
+    else:
+        chunks = iter(response.iter_content(chunk_size=min(4096, limit)))
+        while len(body) < limit and not expired():
+            try:
+                chunk = next(chunks)
+            except StopIteration:
+                break
+            body.extend(chunk[:limit - len(body)])
 
-        piece = chunk[:remaining]
-        chunks.append(piece)
-        size += len(piece)
-
-        if size >= limit:
-            break
-
-    return b"".join(chunks), False
+    return bytes(body), expired()
 
 
 def extract_ip(payload_bytes: bytes) -> str | None:
@@ -635,9 +700,12 @@ def check_proxy(
 
     if use_tcp_check:
         tcp_ok, tcp_error = tcp_check(candidate.host, candidate.port, tcp_timeout)
+        if STOP_EVENT.is_set():
+            return CheckResult(raw_proxy, "cancelled")
         if not tcp_ok:
             return CheckResult(raw_proxy, "tcp_fail", error=tcp_error)
 
+    proxy_urls = {p: canonical_proxy_url(candidate, p) for p in available_protocols}
     try:
         session = create_session(user_agent)
     except Exception as exc:
@@ -658,7 +726,6 @@ def check_proxy(
 
     rng = random.Random()
     skipped_protocols: set[str] = set()
-    proxy_urls = {p: canonical_proxy_url(candidate, p) for p in available_protocols}
 
     def failure_result(status: str | None = None, error: str | None = None) -> CheckResult:
         return CheckResult(
@@ -697,6 +764,19 @@ def check_proxy(
                         return cap_result()
 
                     proxy_url = proxy_urls[protocol]
+                    if protocol in {"http", "https"} and candidate.username is not None:
+                        try:
+                            candidate.username.encode("latin-1")
+                            (candidate.password or "").encode("latin-1")
+                        except UnicodeEncodeError:
+                            last_protocol = protocol
+                            last_proxy_url = proxy_url
+                            last_endpoint = endpoint
+                            last_latency = last_ttfb = None
+                            last_status = "invalid_proxy_auth"
+                            last_error = "HTTP Basic proxy credentials must be Latin-1 encodable"
+                            skipped_protocols.add(protocol)
+                            continue
                     proxy_mapping = {"http": proxy_url, "https": proxy_url}
                     last_protocol = protocol
                     last_proxy_url = proxy_url
@@ -740,6 +820,8 @@ def check_proxy(
                                 last_ttfb = time.perf_counter() - started
                                 last_latency = last_ttfb
 
+                                if STOP_EVENT.is_set():
+                                    return failure_result("cancelled")
                                 if response.status_code == 407:
                                     last_status = "proxy_auth_required"
                                     last_error = "proxy returned HTTP 407"
@@ -758,8 +840,8 @@ def check_proxy(
                                         last_status = "too_many_redirects"
                                         last_error = "redirect limit reached"
                                         break
-                                    target = urljoin(current_url, response.headers["Location"])
                                     try:
+                                        target = urljoin(current_url, response.headers["Location"])
                                         validate_http_url(target, allow_fragment=True)
                                     except ValueError:
                                         last_status = "invalid_redirect"
@@ -809,12 +891,16 @@ def check_proxy(
                                 )
                     except requests.RequestException as exc:
                         last_latency = time.perf_counter() - started
+                        if STOP_EVENT.is_set():
+                            return failure_result("cancelled")
                         last_status, deterministic = classify_request_error(exc)
                         last_error = compact_error(exc)
                         if deterministic:
                             skipped_protocols.add(protocol)
                     except Exception as exc:
                         last_latency = time.perf_counter() - started
+                        if STOP_EVENT.is_set():
+                            return failure_result("cancelled")
                         last_status = "unexpected_error"
                         last_error = f"{exc.__class__.__name__}: {compact_error(exc)}"
 
@@ -836,6 +922,8 @@ def check_proxy(
 def iter_input_lines(path: Path) -> Iterator[str]:
     with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
         for line in handle:
+            if STOP_EVENT.is_set():
+                return
             value = line.strip()
             if value and not value.startswith("#"):
                 yield value
@@ -1035,6 +1123,8 @@ def validate_http_url(url: str, *, allow_fragment: bool = False) -> None:
         raise ValueError("HTTP or HTTPS URL with a hostname required")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("URL must not contain credentials")
+    if parsed.netloc.endswith(":"):
+        raise ValueError("URL contains an empty port")
     if parsed.port is not None:
         validate_port(parsed.port)
     if parsed.netloc.startswith("[") and (
@@ -1282,7 +1372,11 @@ def write_detail(
 
     canonical_url = result.canonical_url
     if redact_credentials and canonical_url:
-        canonical_url = redact_proxy_value(canonical_url)
+        canonical_url = (
+            "[ambiguous proxy redacted]"
+            if ambiguous_auth(result.proxy)
+            else redact_proxy_value(canonical_url)
+        )
 
     error = (
         redact_error_text(result)
@@ -1414,6 +1508,8 @@ def run_checks(
                     state.source_exhausted = True
                     break
 
+                if STOP_EVENT.is_set():
+                    break
                 future = executor.submit(
                     check_proxy,
                     proxy,
@@ -1430,11 +1526,15 @@ def run_checks(
             if not futures:
                 break
 
-            done, _ = wait(
-                futures,
-                timeout=0.25,
-                return_when=FIRST_COMPLETED,
-            )
+            # Cancelled futures may not be marked CANCELLED_AND_NOTIFIED until
+            # a worker drains its queue. Account for them without waiting.
+            done = {future for future in futures if future.done()}
+            if not done:
+                done, _ = wait(
+                    futures,
+                    timeout=0.25,
+                    return_when=FIRST_COMPLETED,
+                )
             if not done:
                 continue
 
@@ -1491,7 +1591,13 @@ def run_checks(
     finally:
         # Running requests cannot be forcefully killed by ThreadPoolExecutor.
         # Socket timeouts limit inactivity, not DNS or total wall-clock time.
-        executor.shutdown(wait=True, cancel_futures=True)
+        try:
+            executor.shutdown(wait=True, cancel_futures=True)
+        finally:
+            # Release the source file before main tries to unlink it (Windows).
+            close_source = getattr(source_iter, "close", None)
+            if callable(close_source):
+                close_source()
 
     return state, stats, valid_results
 
@@ -1508,6 +1614,19 @@ def paths_conflict(
             return first.samefile(second)
         except FileNotFoundError:
             return False
+
+    destinations = [output_path] + ([details_path] if details_path is not None else [])
+    for destination in destinations:
+        if destination.exists() and not destination.is_file():
+            return f"destination is not a regular file: {destination}"
+        for parent in destination.parents:
+            if parent.exists() and not parent.is_dir():
+                return f"destination parent is not a directory: {parent}"
+    if details_path is not None:
+        output_resolved = output_path.resolve()
+        details_resolved = details_path.resolve()
+        if output_resolved in details_resolved.parents or details_resolved in output_resolved.parents:
+            return "output and --details must not be nested within each other"
 
     if same_path(input_path, output_path):
         return "input and output paths must be different"
@@ -1543,8 +1662,6 @@ def main() -> int:
         if not socks_dependency_available():
             message = ('SOCKS protocols requested, but PySocks is unavailable; '
                        'install with: python -m pip install "requests[socks]"')
-            if all(protocol in SOCKS_PROTOCOLS for protocol in args.protocols):
-                parser.error(message)
             print(f"Warning: {message}. Continuing with available protocols.", file=sys.stderr)
 
     if args.insecure:
@@ -1571,25 +1688,6 @@ def main() -> int:
         print("Input preparation interrupted; no output was replaced.", file=sys.stderr)
         return 130
 
-    if total == 0:
-        try:
-            atomic_write_text(
-                output_path,
-                "",
-                durable=args.durable_output,
-            )
-            if args.details:
-                atomic_write_text(
-                    args.details,
-                    DETAILS_HEADER,
-                    durable=args.durable_output,
-                )
-        finally:
-            source_path.unlink(missing_ok=True)
-
-        print("Input contains no proxies.")
-        return 0
-
     print(
         f"Unique: {total}; duplicates skipped: {duplicates}; "
         f"dedup={dedup_mode}",
@@ -1609,7 +1707,7 @@ def main() -> int:
     try:
         if args.shuffle:
             source_list = list(iter_input_lines(source_path))
-            random.SystemRandom().shuffle(source_list)
+            random.shuffle(source_list)
             source: Iterable[str] = source_list
         else:
             source = iter_input_lines(source_path)
@@ -1696,20 +1794,16 @@ def main() -> int:
             print("Interrupted before validation; no output was replaced.", file=sys.stderr)
             return 130
 
-        atomic_replace(
-            temp_output,
-            output_path,
-            durable=args.durable_output,
-        )
+        atomic_replace(temp_output, output_path, durable=False)
         output_committed = True
+        if args.durable_output:
+            fsync_directory(output_path.parent)
 
         if temp_details is not None and args.details is not None:
-            atomic_replace(
-                temp_details,
-                args.details,
-                durable=args.durable_output,
-            )
+            atomic_replace(temp_details, args.details, durable=False)
             details_committed = True
+            if args.durable_output:
+                fsync_directory(args.details.parent)
 
     except BaseException:
         if temp_output is not None and temp_output.exists():
@@ -1739,6 +1833,10 @@ def main() -> int:
         source_path.unlink(missing_ok=True)
 
     elapsed = max(time.perf_counter() - started, 0.001)
+
+    if total == 0 and not STOP_EVENT.is_set():
+        print("Input contains no proxies.")
+        return 0
 
     print()
     print(f"Finished in {elapsed:.2f}s")
